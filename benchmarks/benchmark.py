@@ -389,21 +389,65 @@ class IndexCache:
 # Dataset Loaders
 # =============================================================================
 
+def _download_beir_zip(url: str, dest: Path) -> None:
+    """Download and unzip a BEIR dataset without the beir package."""
+    import shutil
+    import urllib.request
+    import zipfile
+    dest.mkdir(parents=True, exist_ok=True)
+    zip_path = dest / url.rsplit("/", 1)[-1]
+    with urllib.request.urlopen(url) as r, open(zip_path, "wb") as f:
+        shutil.copyfileobj(r, f)
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(dest)
+    zip_path.unlink()
+
+
+def _read_beir_folder(path: Path, split: str = "test"):
+    """Read a BEIR folder like beir's GenericDataLoader: corpus.jsonl, queries.jsonl and
+    qrels/<split>.tsv. Returns (corpus {id: {title, text}}, queries {id: text}, qrels
+    {qid: {doc_id: score}}), with queries limited to those that have qrels."""
+    corpus = {}
+    with open(path / "corpus.jsonl", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                d = json.loads(line)
+                corpus[str(d["_id"])] = {"title": d.get("title", "") or "", "text": d.get("text", "") or ""}
+    qrels: Dict[str, Dict[str, int]] = {}
+    with open(path / "qrels" / f"{split}.tsv", encoding="utf-8") as f:
+        next(f)  # header: query-id  corpus-id  score
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 3:
+                qrels.setdefault(parts[0], {})[parts[1]] = int(parts[2])
+    queries = {}
+    with open(path / "queries.jsonl", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                q = json.loads(line)
+                if str(q["_id"]) in qrels:
+                    queries[str(q["_id"])] = q["text"]
+    return corpus, queries, qrels
+
+
 def load_beir_dataset(dataset_name: str) -> Tuple[DocumentCorpus, List[EvalQuery]]:
     """Load a BEIR benchmark dataset."""
-    if not BEIR_AVAILABLE:
-        raise ImportError("BEIR not installed. Run: pip install beir")
-
     url = f"https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{dataset_name}.zip"
     data_path = Path("./datasets") / dataset_name
 
-    if not data_path.exists():
+    if not (data_path / "corpus.jsonl").exists():
         print_status(f"  Downloading {dataset_name}...")
-        data_path = util.download_and_unzip(url, "./datasets")
+        if BEIR_AVAILABLE:
+            data_path = Path(util.download_and_unzip(url, "./datasets"))
+        else:
+            _download_beir_zip(url, Path("./datasets"))
 
-    corpus_data, queries_data, qrels_data = GenericDataLoader(
-        data_folder=str(data_path)
-    ).load(split="test")
+    if BEIR_AVAILABLE:
+        corpus_data, queries_data, qrels_data = GenericDataLoader(
+            data_folder=str(data_path)
+        ).load(split="test")
+    else:
+        corpus_data, queries_data, qrels_data = _read_beir_folder(data_path, split="test")
 
     documents = [
         Document(
