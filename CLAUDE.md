@@ -82,6 +82,16 @@ python benchmarks/profiler.py --mode comparison --dataset wiki-100k
 | `tantivy` | Tantivy (Rust) | In-memory index, no caching |
 | `pyserini` | Lucene via Pyserini | Requires Java 11+ |
 | `rank-bm25` | rank-bm25 baseline | Pure Python, slow |
+| `vajra-search` | Rust engine (`vajra_search` 0.3+, separate repo) | Parallel CSR index; `--vajra-search-threads N` limits build threads |
+| `vajra-search-parallel` | Rust engine, parallel batch queries | Same index as `vajra-search` |
+| `vajra-search-legacy` | Pre-0.3 Rust engine | A/B only; one-thread hash-map index |
+
+The `vajra-search*` engines need the Rust package in the same environment:
+`RUSTFLAGS="-C target-cpu=native" pip install -e ~/Github/vajra_search_engine`. Their build
+time is split into `convert_s` (Python lists to Rust) and `index_s` in `build_detail`.
+`TAG=<tag> benchmarks/run_suite.sh lexical` runs BEIR SciFact/NFCorpus/FiQA/ArguAna and
+Wikipedia 200k-5M; `python benchmarks/summarize_suite.py results/<tag>` writes `SUITE.md`
+and `wiki_scaling.png`. ArguAna drops each query's own document (BEIR's identical-id rule).
 
 ### Benchmark Outputs
 

@@ -63,6 +63,14 @@ try:
 except ImportError:
     BM25S_AVAILABLE = False
 
+# vajra-search: the Rust engine (github.com/aiexplorations/vajra_search_engine)
+try:
+    import vajra_search as vajra_rs
+    VAJRA_SEARCH_AVAILABLE = hasattr(vajra_rs.VajraSearch, "from_texts")
+except ImportError:
+    vajra_rs = None
+    VAJRA_SEARCH_AVAILABLE = False
+
 # Tantivy (Rust-based search engine)
 try:
     import tantivy
@@ -289,6 +297,8 @@ class BenchmarkResult:
     # Batch query metrics (optional)
     batch_latency_ms: Optional[float] = None  # Total time for batch
     batch_qps: Optional[float] = None  # Queries per second in batch mode
+    # Build time breakdown, where the engine reports one (e.g. convert_s, index_s, threads)
+    build_detail: Optional[Dict[str, Any]] = None
     # Sample queries with results
     sample_queries: Optional[List[QuerySample]] = None
 
@@ -589,6 +599,60 @@ class VajraEngine:
             return [self.search(q, top_k) for q in queries]
 
 
+# Threads for vajra-search index builds (--vajra-search-threads). None = all cores.
+VAJRA_SEARCH_THREADS: Optional[int] = None
+
+
+class VajraSearchRustEngine:
+    """Wrapper for the Rust vajra-search engine (vajra_search package).
+
+    variant:
+      "single"   - VajraSearchParallel; single queries, batch run sequentially
+      "parallel" - VajraSearchParallel; batch queries run in parallel (Rust threads)
+      "legacy"   - VajraSearchLegacy, the pre-0.3 engine (hash-map index, one-thread
+                   build); single queries, batch in parallel. For A/B only.
+
+    The index is built from parallel lists of ids/titles/contents (no per-document
+    Python objects). build_detail splits build time into converting the Python corpus
+    to Rust strings plus list building ("convert_s") and the Rust index build ("index_s").
+    """
+
+    def __init__(self, corpus: DocumentCorpus, variant: str = "single", threads: Optional[int] = None):
+        self.corpus = corpus
+        self.variant = variant
+        self.threads = threads
+        self.engine = None
+        self.supports_batch = variant in ("parallel", "legacy")
+        self.build_detail: Dict[str, Any] = {}
+
+    def build(self):
+        t = time.perf_counter()
+        ids = [doc.id for doc in self.corpus]
+        titles = [doc.title or "" for doc in self.corpus]
+        contents = [doc.content or "" for doc in self.corpus]
+        if self.variant == "legacy":
+            self.engine = vajra_rs.VajraSearchLegacy.from_texts(ids, titles, contents, k1=1.5, b=0.75)
+        else:
+            self.engine = vajra_rs.VajraSearchParallel.from_texts(
+                ids, titles, contents, k1=1.5, b=0.75, num_threads=self.threads
+            )
+        total = time.perf_counter() - t
+        index_s = self.engine.build_seconds
+        self.build_detail = {
+            "convert_s": round(total - index_s, 4),
+            "index_s": round(index_s, 4),
+            "threads": 1 if self.variant == "legacy" else (self.threads or os.cpu_count()),
+        }
+
+    def search(self, query: str, top_k: int = 10) -> List[str]:
+        return [r.doc_id for r in self.engine.search(query, top_k=top_k)]
+
+    def search_batch(self, queries: List[str], top_k: int = 10) -> List[List[str]]:
+        if self.supports_batch:
+            return [[r.doc_id for r in rs] for rs in self.engine.search_batch(queries, top_k=top_k)]
+        return [self.search(q, top_k) for q in queries]
+
+
 class RankBM25Engine:
     """Wrapper for rank-bm25."""
 
@@ -801,8 +865,13 @@ def run_benchmark(
     index_cache: Optional[IndexCache],
     progress: BenchmarkProgress,
     workers: int = 8,
+    ignore_identical_ids: bool = False,
 ) -> DatasetResult:
-    """Run benchmark on a dataset."""
+    """Run benchmark on a dataset.
+
+    ignore_identical_ids: drop a query's own id from its results before scoring (BEIR's
+    rule for ArguAna, whose queries are corpus documents), as benchmark_hybrid.py does.
+    """
 
     results = []
     n_engines = len(engines)
@@ -821,6 +890,11 @@ def run_benchmark(
             continue
         if engine_name.startswith("bm25s") and not BM25S_AVAILABLE:
             print_status(f"  Skipping {engine_name} (not installed)")
+            progress.update(main_task, advance=3)
+            continue
+        if engine_name.startswith("vajra-search") and not VAJRA_SEARCH_AVAILABLE:
+            print_status(f"  Skipping {engine_name} (vajra-search 0.3+ not installed: "
+                         f"pip install -e ~/Github/vajra_search_engine)")
             progress.update(main_task, advance=3)
             continue
         if engine_name == "tantivy" and not TANTIVY_AVAILABLE:
@@ -855,7 +929,7 @@ def run_benchmark(
             cache_key = "vajra"
         elif engine_name in ("bm25s", "bm25s-parallel"):
             cache_key = "bm25s"
-        elif engine_name in ("tantivy", "pyserini"):
+        elif engine_name in ("tantivy", "pyserini") or engine_name.startswith("vajra-search"):
             cache_key = None  # No caching for these engines
         else:
             cache_key = engine_name
@@ -879,6 +953,12 @@ def run_benchmark(
             engine = BM25SEngine(corpus, n_threads=1)
         elif engine_name == "bm25s-parallel":
             engine = BM25SEngine(corpus, n_threads=workers)
+        elif engine_name == "vajra-search":
+            engine = VajraSearchRustEngine(corpus, "single", VAJRA_SEARCH_THREADS)
+        elif engine_name == "vajra-search-parallel":
+            engine = VajraSearchRustEngine(corpus, "parallel", VAJRA_SEARCH_THREADS)
+        elif engine_name == "vajra-search-legacy":
+            engine = VajraSearchRustEngine(corpus, "legacy")
         elif engine_name == "tantivy":
             engine = TantivyEngine(corpus)
         elif engine_name == "pyserini":
@@ -906,6 +986,11 @@ def run_benchmark(
                     index_cache.save(cache_key, corpus, engine.retriever)
                 elif cache_key == "vajra":
                     index_cache.save(cache_key, corpus, engine.engine)
+
+        build_detail = getattr(engine, "build_detail", None) or None
+        if build_detail and not index_loaded:
+            print_status(f"  {engine_name}: build {build_time:.2f}s = convert {build_detail['convert_s']:.2f}s "
+                         f"+ index {build_detail['index_s']:.2f}s ({build_detail['threads']} threads)")
 
         progress.update(main_task, advance=1)
 
@@ -944,6 +1029,8 @@ def run_benchmark(
             retrieved = engine.search(query.text, top_k=10)
             query_latency = time.time() - start
             latencies.append(query_latency)
+            if ignore_identical_ids:
+                retrieved = [d for d in retrieved if d != query.query_id]
 
             query_recall = recall_at_k(retrieved, query.relevant_docs, 10)
             query_ndcg = ndcg_at_k(retrieved, query.relevant_docs, 10)
@@ -999,7 +1086,15 @@ def run_benchmark(
             batch_latency_ms=batch_latency_ms,
             batch_qps=batch_qps,
             sample_queries=sample_queries,
+            build_detail=build_detail,
         ))
+
+        # Free this engine's index before building the next one, so two large indexes are
+        # never alive at once (matters at Wikipedia 2M-5M).
+        del engine
+        cached_index = None
+        import gc
+        gc.collect()
 
     progress.complete(main_task)
 
@@ -1115,12 +1210,13 @@ def append_to_log(results: List[DatasetResult], log_path: Path):
 # =============================================================================
 
 DATASET_CHOICES = [
-    'beir-scifact', 'beir-nfcorpus',
+    'beir-scifact', 'beir-nfcorpus', 'beir-fiqa', 'beir-arguana',
     'wiki-100k', 'wiki-200k', 'wiki-500k', 'wiki-1m', 'wiki-2m', 'wiki-5m',
     'custom',
 ]
 
-ENGINE_CHOICES = ['vajra', 'vajra-parallel', 'bm25s', 'bm25s-parallel', 'rank-bm25', 'tantivy', 'pyserini']
+ENGINE_CHOICES = ['vajra', 'vajra-parallel', 'vajra-search', 'vajra-search-parallel', 'vajra-search-legacy',
+                  'bm25s', 'bm25s-parallel', 'rank-bm25', 'tantivy', 'pyserini']
 
 
 def main():
@@ -1192,10 +1288,17 @@ Examples:
              "default (1 from 0.5.1; 0.5.0 always used a process pool)"
     )
 
+    parser.add_argument(
+        '--vajra-search-threads', type=int, default=None,
+        help="Threads for vajra-search index builds (default: all cores). Use 1 for a "
+             "single-threaded comparison with bm25s and Pyserini (which index on one thread here)"
+    )
+
     args = parser.parse_args()
 
-    global VAJRA_N_JOBS
+    global VAJRA_N_JOBS, VAJRA_SEARCH_THREADS
     VAJRA_N_JOBS = args.vajra_n_jobs
+    VAJRA_SEARCH_THREADS = args.vajra_search_threads
 
     # Setup
     print_header("VAJRA BM25 BENCHMARK")
@@ -1243,7 +1346,8 @@ Examples:
                 result = run_benchmark(
                     dataset_name, corpus, queries,
                     args.engines, index_cache, progress,
-                    workers=args.workers
+                    workers=args.workers,
+                    ignore_identical_ids=(dataset == 'beir-arguana'),
                 )
                 all_results.append(result)
 
